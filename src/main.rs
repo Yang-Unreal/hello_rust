@@ -47,6 +47,55 @@ impl From<serde_json::Error> for BankError {
 
 type Result<T> = std::result::Result<T, BankError>;
 
+// --- Contexts ---
+struct DepositContext<'a> {
+    pub account: &'a mut Account,
+}
+
+struct WithdrawContext<'a> {
+    pub account: &'a mut Account,
+}
+
+struct TransferContext<'a> {
+    pub from: &'a mut Account,
+    pub to: &'a mut Account,
+}
+
+// --- Logic (The Contract) ---
+// Note: These functions do NOT know about the Bank struct.
+// They only operate on the data provided via Context.
+
+fn process_deposit(ctx: DepositContext, amount: u64) -> Result<()> {
+    if amount == 0 {
+        return Err(BankError::InvalidAmount);
+    }
+    ctx.account.balance += amount;
+    Ok(())
+}
+
+fn process_withdraw(ctx: WithdrawContext, amount: u64) -> Result<()> {
+    if amount == 0 {
+        return Err(BankError::InvalidAmount);
+    }
+    if ctx.account.balance < amount {
+        return Err(BankError::InsufficientFunds);
+    }
+    ctx.account.balance -= amount;
+    Ok(())
+}
+
+fn process_transfer(ctx: TransferContext, amount: u64) -> Result<()> {
+    if amount == 0 {
+        return Err(BankError::InvalidAmount);
+    }
+    if ctx.from.balance < amount {
+        return Err(BankError::InsufficientFunds);
+    }
+    ctx.from.balance -= amount;
+    ctx.to.balance += amount;
+    Ok(())
+}
+
 // --- Data Structures ---
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -139,91 +188,31 @@ impl Bank {
         Ok(())
     }
 
-    fn deposit(&mut self, id: u32, amount: u64) -> Result<()> {
-        if amount == 0 {
-            return Err(BankError::InvalidAmount);
-        }
-
-        let new_balance = {
-            let account = self
-                .accounts
-                .get_mut(&id)
-                .ok_or(BankError::AccountNotFound(id))?;
-            account.balance += amount;
-            account.balance
-        };
-
-        self.record_transaction(None, Some(id), amount, "Deposit".to_string())?;
-
-        println!(
-            "Deposited {} to account {}. New balance: {}",
-            amount, id, new_balance
-        );
-        Ok(())
-    }
-
-    fn withdraw(&mut self, id: u32, amount: u64) -> Result<()> {
-        if amount == 0 {
-            return Err(BankError::InvalidAmount);
-        }
-
-        // Scope for mutable borrow of account
-        {
-            let account = self
-                .accounts
-                .get_mut(&id)
-                .ok_or(BankError::AccountNotFound(id))?;
-
-            if account.balance < amount {
-                return Err(BankError::InsufficientFunds);
-            }
-
-            account.balance -= amount;
-            println!(
-                "Withdrew {} from account {}. New balance: {}",
-                amount, id, account.balance
-            );
-        }
-
-        self.record_transaction(Some(id), None, amount, "Withdrawal".to_string())?;
-
-        Ok(())
-    }
-
-    fn transfer(&mut self, from_id: u32, to_id: u32, amount: u64) -> Result<()> {
-        if from_id == to_id {
+    // Helper for Level 9: Simulate Runtime account loading
+    // In Solana, the runtime allows multiple mutable borrows of different accounts.
+    // In Rust, we have to prove disjointness manually.
+    fn get_two_accounts_mut(&mut self, id1: u32, id2: u32) -> Result<(&mut Account, &mut Account)> {
+        if id1 == id2 {
             return Err(BankError::SameAccountTransfer);
         }
-        if amount == 0 {
-            return Err(BankError::InvalidAmount);
+
+        let mut acc1 = None;
+        let mut acc2 = None;
+
+        for (id, acc) in self.accounts.iter_mut() {
+            if *id == id1 {
+                acc1 = Some(acc);
+            } else if *id == id2 {
+                acc2 = Some(acc);
+            }
         }
 
-        // Validate accounts exist
-        if !self.accounts.contains_key(&from_id) {
-            return Err(BankError::AccountNotFound(from_id));
+        match (acc1, acc2) {
+            (Some(a), Some(b)) => Ok((a, b)),
+            (Some(_), None) => Err(BankError::AccountNotFound(id2)),
+            (None, Some(_)) => Err(BankError::AccountNotFound(id1)),
+            (None, None) => Err(BankError::AccountNotFound(id1)),
         }
-        if !self.accounts.contains_key(&to_id) {
-            return Err(BankError::AccountNotFound(to_id));
-        }
-
-        // Validate sufficient funds
-        let from_balance = self.get_balance(from_id)?;
-        if from_balance < amount {
-            return Err(BankError::InsufficientFunds);
-        }
-
-        // Perform transfer
-        if let Some(from_acc) = self.accounts.get_mut(&from_id) {
-            from_acc.balance -= amount;
-        }
-        if let Some(to_acc) = self.accounts.get_mut(&to_id) {
-            to_acc.balance += amount;
-        }
-
-        self.record_transaction(Some(from_id), Some(to_id), amount, "Transfer".to_string())?;
-
-        println!("Transferred {} from {} to {}", amount, from_id, to_id);
-        Ok(())
     }
 
     fn list_accounts(&self) {
@@ -282,10 +271,97 @@ fn print_help() {
     println!("  deposit <id> <amount>");
     println!("  withdraw <id> <amount>");
     println!("  transfer <from_id> <to_id> <amount>");
+    println!("  balance <id>");
     println!("  list (accounts)");
     println!("  history (transactions)");
     println!("  help");
     println!("  exit");
+}
+
+// 1. 定义指令集 (Instruction Set)
+// 这是客户端和合约通信的协议
+#[derive(Serialize, Deserialize, Debug)]
+enum BankInstruction {
+    CreateAccount {
+        name: String,
+        initial_balance: u64,
+    },
+    Deposit {
+        id: u32,
+        amount: u64,
+    },
+    Withdraw {
+        id: u32,
+        amount: u64,
+    },
+    Transfer {
+        from_id: u32,
+        to_id: u32,
+        amount: u64,
+    },
+}
+
+// 2. 模拟合约入口
+// 在 Solana 中，program_id, accounts, instruction_data 是标准参数
+// 这里我们简化，只传 bank 状态和指令
+// 2. 模拟合约入口 (The Runtime / Dispatcher)
+fn process_instruction(bank: &mut Bank, instruction: BankInstruction) -> Result<()> {
+    match instruction {
+        BankInstruction::CreateAccount {
+            name,
+            initial_balance,
+        } => {
+            let id = bank.create_account(name, initial_balance);
+            println!("Program Log: Created account {}", id);
+            Ok(())
+        }
+        BankInstruction::Deposit { id, amount } => {
+            let account = bank
+                .accounts
+                .get_mut(&id)
+                .ok_or(BankError::AccountNotFound(id))?;
+            let ctx = DepositContext { account };
+            process_deposit(ctx, amount)?;
+            bank.record_transaction(None, Some(id), amount, "Deposit".to_string())?;
+            println!("Deposit success");
+            Ok(())
+        }
+        BankInstruction::Withdraw { id, amount } => {
+            let account = bank
+                .accounts
+                .get_mut(&id)
+                .ok_or(BankError::AccountNotFound(id))?;
+            let ctx = WithdrawContext { account };
+            process_withdraw(ctx, amount)?;
+            bank.record_transaction(Some(id), None, amount, "Withdrawal".to_string())?;
+            println!("Withdraw success");
+            Ok(())
+        }
+        BankInstruction::Transfer {
+            from_id,
+            to_id,
+            amount,
+        } => {
+            let (from, to) = bank.get_two_accounts_mut(from_id, to_id)?;
+            let ctx = TransferContext { from, to };
+            process_transfer(ctx, amount)?;
+            bank.record_transaction(Some(from_id), Some(to_id), amount, "Transfer".to_string())?;
+            println!("Transfer success");
+            Ok(())
+        }
+    }
+}
+
+fn process_and_simulate_network(bank: &mut Bank, instruction: BankInstruction) -> Result<()> {
+    // 1. Serialize (Client side)
+    let serialized = serde_json::to_string(&instruction)?;
+    println!(" [Network] Sending transaction data: {}", serialized);
+
+    // 2. Deserialize (Server/Chain side)
+    let deserialized_instruction: BankInstruction = serde_json::from_str(&serialized)?;
+
+    // 3. Process
+    process_instruction(bank, deserialized_instruction)
 }
 
 fn main() -> Result<()> {
@@ -323,15 +399,21 @@ fn main() -> Result<()> {
                     continue;
                 }
                 let name = parts[1].to_string();
-                let balance: u64 = match parts[2].parse() {
+                let initial_balance: u64 = match parts[2].parse() {
                     Ok(b) => b,
                     Err(_) => {
                         println!("Invalid balance");
                         continue;
                     }
                 };
-                let id = bank.create_account(name, balance);
-                println!("Account created with ID: {}", id);
+
+                let instruction = BankInstruction::CreateAccount {
+                    name,
+                    initial_balance,
+                };
+                if let Err(e) = process_and_simulate_network(&mut bank, instruction) {
+                    println!("Error: {}", e);
+                }
             }
             "deposit" => {
                 if parts.len() < 3 {
@@ -352,7 +434,9 @@ fn main() -> Result<()> {
                         continue;
                     }
                 };
-                if let Err(e) = bank.deposit(id, amount) {
+
+                let instruction = BankInstruction::Deposit { id, amount };
+                if let Err(e) = process_and_simulate_network(&mut bank, instruction) {
                     println!("Error: {}", e);
                 }
             }
@@ -375,7 +459,9 @@ fn main() -> Result<()> {
                         continue;
                     }
                 };
-                if let Err(e) = bank.withdraw(id, amount) {
+
+                let instruction = BankInstruction::Withdraw { id, amount };
+                if let Err(e) = process_and_simulate_network(&mut bank, instruction) {
                     println!("Error: {}", e);
                 }
             }
@@ -401,27 +487,58 @@ fn main() -> Result<()> {
                 let amount: u64 = match parts[3].parse() {
                     Ok(a) => a,
                     Err(_) => {
-                        println!("Invalid amount");
+                        println!("Invalid Amount");
                         continue;
                     }
                 };
-                if let Err(e) = bank.transfer(from_id, to_id, amount) {
+
+                let instruction = BankInstruction::Transfer {
+                    from_id,
+                    to_id,
+                    amount,
+                };
+                if let Err(e) = process_and_simulate_network(&mut bank, instruction) {
                     println!("Error: {}", e);
                 }
             }
-            "list" => bank.list_accounts(),
-            "history" => bank.list_transactions(),
-            "help" => print_help(),
+            "list" => {
+                bank.list_accounts();
+            }
+            "history" => {
+                bank.list_transactions();
+            }
+            "balance" => {
+                if parts.len() < 2 {
+                    println!("Usage: balance <id>");
+                    continue;
+                }
+                let id: u32 = match parts[1].parse() {
+                    Ok(i) => i,
+                    Err(_) => {
+                        println!("Invalid ID");
+                        continue;
+                    }
+                };
+                match bank.get_balance(id) {
+                    Ok(balance) => println!("Account {} balance: {}", id, balance),
+                    Err(e) => println!("Error: {}", e),
+                }
+            }
+            "help" => {
+                print_help();
+            }
             "exit" => {
-                println!("Saving and exiting...");
+                if let Err(e) = bank.save_to_file(db_path) {
+                    println!("Error saving DB: {}", e);
+                }
+                println!("Goodbye!");
                 break;
             }
-            _ => println!("Unknown command. Type 'help' for options."),
+            _ => {
+                println!("Unknown command. Type 'help' for a list of commands.");
+            }
         }
     }
-
-    // Save state
-    bank.save_to_file(db_path)?;
 
     Ok(())
 }
@@ -442,7 +559,9 @@ mod tests {
     fn test_deposit() {
         let mut bank = Bank::new();
         let id = bank.create_account("Test".to_string(), 100);
-        bank.deposit(id, 50).unwrap();
+
+        process_instruction(&mut bank, BankInstruction::Deposit { id, amount: 50 }).unwrap();
+
         assert_eq!(bank.get_balance(id).unwrap(), 150);
         assert_eq!(bank.transactions.len(), 2); // Initial + Deposit
     }
@@ -451,7 +570,9 @@ mod tests {
     fn test_withdraw() {
         let mut bank = Bank::new();
         let id = bank.create_account("Test".to_string(), 100);
-        bank.withdraw(id, 50).unwrap();
+
+        process_instruction(&mut bank, BankInstruction::Withdraw { id, amount: 50 }).unwrap();
+
         assert_eq!(bank.get_balance(id).unwrap(), 50);
     }
 
@@ -459,7 +580,9 @@ mod tests {
     fn test_withdraw_insufficient() {
         let mut bank = Bank::new();
         let id = bank.create_account("Test".to_string(), 100);
-        let result = bank.withdraw(id, 200);
+
+        let result = process_instruction(&mut bank, BankInstruction::Withdraw { id, amount: 200 });
+
         assert!(matches!(result, Err(BankError::InsufficientFunds)));
     }
 
@@ -469,7 +592,15 @@ mod tests {
         let alice = bank.create_account("Alice".to_string(), 100);
         let bob = bank.create_account("Bob".to_string(), 50);
 
-        bank.transfer(alice, bob, 30).unwrap();
+        process_instruction(
+            &mut bank,
+            BankInstruction::Transfer {
+                from_id: alice,
+                to_id: bob,
+                amount: 30,
+            },
+        )
+        .unwrap();
 
         assert_eq!(bank.get_balance(alice).unwrap(), 70);
         assert_eq!(bank.get_balance(bob).unwrap(), 80);
@@ -482,7 +613,14 @@ mod tests {
         let alice = bank.create_account("Alice".to_string(), 100);
         let bob = bank.create_account("Bob".to_string(), 50);
 
-        let result = bank.transfer(alice, bob, 200);
+        let result = process_instruction(
+            &mut bank,
+            BankInstruction::Transfer {
+                from_id: alice,
+                to_id: bob,
+                amount: 200,
+            },
+        );
         assert!(matches!(result, Err(BankError::InsufficientFunds)));
 
         // Balances should remain unchanged
