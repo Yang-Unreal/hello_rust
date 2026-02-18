@@ -1,0 +1,21 @@
+{
+  "accounts": {
+    "1": {
+      "id": 1,
+      "name": "Yang",
+      "balance": 1000
+    }
+  },
+  "transactions": [
+    {
+      "id": 1,
+      "from_id": null,
+      "to_id": 1,
+      "amount": 1000,
+      "timestamp": 1771313546,
+      "description": "Initial Deposit"
+    }
+  ],
+  "next_account_id": 2,
+  "next_transaction_id": 2
+}
